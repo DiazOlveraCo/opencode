@@ -371,31 +371,31 @@ export const suspendAll: (window?: Duration.Duration) => Effect.Effect<ReadonlyA
   const store = yield* Effect.serviceOption(CodeModeSnapshots.Service)
   if (Option.isNone(store)) return []
   const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(window)
-  const left = yield* Effect.forEach(
-    Array.from(runs).filter(([, run]) => run.full && run.program !== undefined),
-    ([runID, run]) =>
-      suspendForHandoff(runID, run, deadline).pipe(Effect.provideService(CodeModeSnapshots.Service, store.value)),
-    { concurrency: "unbounded" },
-  )
-  return left.filter((runID): runID is string => runID !== undefined)
+  // A save that did not suspend leaves an ended run or one another suspend is already saving; neither is retried.
+  const settled = new Set<string>()
+  const pending = () =>
+    Array.from(runs).filter(([runID, run]) => run.full && run.program !== undefined && !settled.has(runID))
+  while (true) {
+    // Re-read the registry every round, so a script started while the handoff waits is saved too.
+    const current = pending()
+    if (current.length === 0) return []
+    yield* Effect.forEach(
+      current,
+      ([runID]) =>
+        Effect.exit(suspend(runID)).pipe(
+          Effect.provideService(CodeModeSnapshots.Service, store.value),
+          Effect.tap((exit) => {
+            if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) return Effect.interrupt
+            if (Exit.isSuccess(exit)) settled.add(runID)
+            return Effect.void
+          }),
+        ),
+      { concurrency: "unbounded" },
+    )
+    if ((yield* Clock.currentTimeMillis) >= deadline) return pending().map(([runID]) => runID)
+    yield* Effect.sleep(SUSPEND_RETRY)
+  }
 })
-
-const suspendForHandoff = (
-  runID: string,
-  run: LocalRun,
-  deadline: number,
-): Effect.Effect<string | undefined, never, CodeModeSnapshots.Service> =>
-  Effect.gen(function* () {
-    while (true) {
-      const attempted = yield* Effect.exit(suspend(runID))
-      // Anything but a blocking SuspendError leaves the run saved, ended or unable to save; the handoff goes on.
-      if (Exit.isSuccess(attempted)) return undefined
-      if (Cause.hasInterrupts(attempted.cause)) return yield* Effect.interrupt
-      if (runs.get(runID) !== run) return undefined
-      if ((yield* Clock.currentTimeMillis) >= deadline) return runID
-      yield* Effect.sleep(SUSPEND_RETRY)
-    }
-  })
 
 export const create = (
   inventory: Inventory,

@@ -647,6 +647,47 @@ describe("suspending every run for a planned handoff", () => {
     await detached.promise
   })
 
+  test("saves runs started while the handoff window is open", async () => {
+    const store = CodeModeSnapshots.memory()
+    const blockCalled = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const waitCalled = Promise.withResolvers<void>()
+    const block = registration("block", unreached)
+    const wait = registration("wait", idempotent(unreached))
+    const runner: Runner = {
+      executeTool: (name) =>
+        name === "block"
+          ? Effect.promise(() => {
+              blockCalled.resolve()
+              return gate.promise
+            }).pipe(Effect.as({ output: "blocked" }))
+          : Effect.sync(() => waitCalled.resolve()).pipe(Effect.andThen(Effect.never), Effect.as({ output: "waited" })),
+    }
+    const { phases } = executeTool([block, wait], runner, true)
+    const first = startData(
+      await run(
+        phases.start(
+          { code: "await tools.block({ value: 1 }); return (await tools.wait({ value: 2 })).output" },
+          context,
+        ),
+        store,
+      ),
+    )
+    await blockCalled.promise
+    const suspending = run(CodeModeTool.suspendAll(Duration.seconds(1)), store)
+    await Bun.sleep(40)
+    expect(Option.isNone(await run(store.read(first.runID), store))).toBe(true)
+    // This run starts after the handoff read the registry, so a later round has to find it.
+    const second = startData(
+      await run(phases.start({ code: "return (await tools.wait({ value: 3 })).output" }, context), store),
+    )
+    await waitCalled.promise
+    gate.resolve()
+    expect(await suspending).toEqual([])
+    expect(Option.isSome(await run(store.read(first.runID), store))).toBe(true)
+    expect(Option.isSome(await run(store.read(second.runID), store))).toBe(true)
+  })
+
   test("leaves a run whose call never finishes after the window", async () => {
     const store = CodeModeSnapshots.memory()
     const called = Promise.withResolvers<void>()
