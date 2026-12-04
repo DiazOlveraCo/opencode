@@ -356,7 +356,7 @@ export const suspend: (
 })
 
 /** How long a planned handoff keeps retrying runs whose in-flight call can't be detached. */
-export const SUSPEND_WINDOW = Duration.seconds(30)
+const SUSPEND_WINDOW = Duration.seconds(30)
 /** How often a blocked run is tried again while that window lasts. */
 const SUSPEND_RETRY = Duration.millis(25)
 
