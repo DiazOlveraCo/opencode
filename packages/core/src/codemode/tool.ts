@@ -280,7 +280,9 @@ const RunState = Schema.Struct({
   // The output-file index and input of each durable call, taken when it started.
   durable: Schema.Record(Schema.String, Schema.Struct({ index: Schema.Number, input: Schema.Json })),
   // Each unsettled call's before-hook outcome by its key, so an idempotent call run again on resume fires the hook once.
-  before: Schema.Record(Schema.String, Schema.Struct({ callID: CallID, tool: Schema.String, input: Schema.Json })),
+  before: Schema.optionalKey(
+    Schema.Record(Schema.String, Schema.Struct({ callID: CallID, tool: Schema.String, input: Schema.Json })),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed({}))),
   diffs: CodeModeDiffs.State,
 })
 type RunState = typeof RunState.Type
@@ -461,7 +463,13 @@ export const create = (
                   cancel: undefined,
                   before: {
                     ...(recorded === undefined ? {} : { recorded: { tool: recorded.tool, input: recorded.input } }),
-                    record: (tool, input) => void beforeCalls.set(key, { callID: id, tool, input: jsonClone(input) }),
+                    record: (tool, input) => {
+                      // Only an idempotent call runs again after a suspend, so only its outcome is worth keeping.
+                      if (callContext.idempotent !== true) return
+                      const value = jsonValue(input)
+                      // A re-run can't restore a value JSON cannot hold, so it fires the hook again instead.
+                      if (value !== undefined) beforeCalls.set(key, { callID: id, tool, input: value })
+                    },
                   },
                 }).pipe(
                   Effect.provideService(Parent, context.id),
@@ -704,13 +712,20 @@ export const create = (
   } satisfies Info
 }
 
+// A value as JSON, or undefined when JSON cannot hold it.
+function jsonValue(value: unknown): Schema.Json | undefined {
+  if (value === undefined) return undefined
+  try {
+    const text = JSON.stringify(value)
+    return text === undefined ? undefined : JSON.parse(text)
+  } catch {
+    return undefined
+  }
+}
+
 // A durable call's input is saved with a suspended run, so a value that isn't JSON is saved as null.
 export function jsonClone(value: unknown): Schema.Json {
-  try {
-    return JSON.parse(JSON.stringify(value ?? null)) ?? null
-  } catch {
-    return null
-  }
+  return jsonValue(value) ?? null
 }
 
 // Runs `settle` when a call really ends: psychoscript skips `tool.after` for a call a suspend detached.
