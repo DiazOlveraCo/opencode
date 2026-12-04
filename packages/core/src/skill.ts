@@ -1,5 +1,4 @@
 import { Config } from "./config.js"
-import { Mode } from "./mode.js"
 
 export * as Skill from "./skill.js"
 
