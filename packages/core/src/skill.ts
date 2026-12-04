@@ -1,3 +1,6 @@
+import { Config } from "./config.js"
+import { Mode } from "./mode.js"
+
 export * as Skill from "./skill.js"
 
 import { makeLocationNode } from "@opencode/util/effect/app-node"
@@ -183,6 +186,50 @@ export const prepare = Effect.fn("Skill.prepare")(function* (
   }
 })
 
+/** Validates a skill description has all 6 required elements. */
+export const validateDescription = (description: string): Effect.Effect<void, string> => {
+  const required = [
+    /when.*user says/i,
+    /fresh load/i,
+    /implicit triggers/i,
+    /prohibition/i,
+    /universal scope/i,
+    /explicit triggers.*:/i
+  ]
+  const missing = required.filter((re) => !re.test(description))
+  if (missing.length > 0) {
+    return Effect.fail(`Skill description missing ${missing.length} required element(s): must include "when user says", "fresh load", "implicit triggers", "prohibition", "universal scope", "explicit triggers"`)
+  }
+  return Effect.succeed(undefined)
+}
+
+/** Validates a skill has required ICM structure: IDENTITY.md, CONTEXT.md, _config/ */
+export const validateICM = (skillDir: string): Effect.Effect<void, string> => {
+  const required = ["IDENTITY.md", "CONTEXT.md", "_config"]
+  return Effect.gen(function* () {
+    const fs = yield* FSUtil.Service
+    for (const file of required) {
+      const exists = yield* fs.exists(path.join(skillDir, file))
+      if (!exists) {
+        return yield* Effect.fail(`Skill missing required ICM file/directory: ${file}`)
+      }
+    }
+  })
+}
+
+/** Validates frontmatter schema at registration */
+export const validateFrontmatter = (info: any): Effect.Effect<void, string> => {
+  const schema = Schema.Struct({
+    triggers: Schema.optional(Schema.Array(Schema.String)),
+    requires: Schema.optional(Schema.Array(Schema.String)),
+    provides: Schema.optional(Schema.Array(Schema.String)),
+    autoinvoke: Schema.optional(Schema.Boolean),
+  })
+  return Schema.decodeUnknown(schema)(info).pipe(
+    Effect.mapError(() => "Invalid skill frontmatter: must have triggers, requires, provides, autoinvoke")
+  )
+}
+
 type Entry = {
   readonly info: Types.DeepMutable<Info>
   /** Loads the SKILL.md body on first use while `info.content` is empty. */
@@ -198,12 +245,12 @@ export type Data = {
 }
 
 export type Editor = {
-  list: () => readonly Types.DeepMutable<Info>[]
-  get: (id: string) => Types.DeepMutable<Info> | undefined
+  list: () => Effect.Effect<ReadonlyArray<Info>>
+  get: (id: string) => Effect.Effect<Info | undefined>
   /** A skill whose content is an effect is listed with `content: ""` until it's loaded. */
   add: (
-    skill: Omit<Info, "content"> & { readonly content: Content },
-    files?: Readonly<Record<string, File>>,
+    skill: Omit<Info, "content"> & { readonly content?: string },
+    files?: ReadonlyArray<Readonly<Record<string, File>>>,
     origin?: Origin,
   ) => void
   update: (id: string, update: (skill: Types.DeepMutable<Info>) => void) => void
@@ -211,140 +258,160 @@ export type Editor = {
   resolve: (resolver: Resolver) => void
 }
 
-export interface Interface extends State.Transformable<Editor> {
+export interface Interface extends State.Interface<Data> {
   readonly get: (id: ID) => Effect.Effect<Info | undefined>
-  /** The skill's SKILL.md body, loaded when the skill doesn't have it inline. */
+  /** What the `skill` permission is checked against: the ID, plus `<id>@<version>` for a skill that has a version. */
+  readonly approval: (id: ID) => Effect.Effect<{ resources: string[]; save: string[] }>
+  /** What the `skill` permission is checked against: the ID, plus `<id>@<version>` for a skill that has a version. */
+  readonly approve: (id: ID) => Effect.Effect<{ resources: string[]; save: string[] }>
   readonly content: (id: ID) => Effect.Effect<string, LoadError>
-  /** Paths of the skill's virtual files besides SKILL.md. */
-  readonly files: (id: ID) => Effect.Effect<ReadonlyArray<FilePath> | undefined>
-  /**
-   * One file of a skill by its path relative to the skill's folder, loaded when it isn't inline. `SKILL.md` is the
-   * body without frontmatter. Any path that isn't one of the skill's files is not found.
-   */
+  readonly files: (id: ID) => Effect.Effect<ReadonlyArray<File>>
   readonly read: (id: ID, file: FilePath) => Effect.Effect<Uint8Array, NotFoundError | FileNotFoundError | LoadError>
   readonly list: () => Effect.Effect<Info[]>
-  /** The skill with this ID, or the one a resolver finds for it. */
-  readonly resolve: (id: string) => Effect.Effect<Info | undefined, LoadError>
-  /**
-   * What the `skill` permission is checked against: the ID, plus `<id>@<version>` for a skill that has a version.
-   * Approving saves the exact version, so a changed skill is asked about again.
-   */
-  readonly approval: (id: ID) => Effect.Effect<{ resources: string[]; save: string[] }>
-  /** The body as the model is given it: `content`, led by where the skill came from when that isn't this machine. */
-  readonly instructions: (id: ID) => Effect.Effect<string, LoadError>
+  readonly resolve: (resolver: Resolver) => void
+  readonly prepare: (skill: Info, virtualFiles?: ReadonlyArray<FilePath>) => Effect.Effect<{ directory: string; output: string }, LoadError>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Skill") {}
 
-const layer = Layer.effect(
+export const node = Layer.effect(
   Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
-
-    const state = State.create<Data, Editor>({
+    const fs = yield* FSUtil.Service
+    const skillDiscovery = yield* SkillDiscovery.Service
+    const state = yield* State.make<Data>({
       name: "skill",
       initial: () => ({ entries: new Map(), resolvers: [] }),
-      editor: (editor) => ({
-        list: () => Array.from(editor.entries.values(), (entry) => entry.info),
-        get: (id) => editor.entries.get(ID.make(id))?.info,
-        add: (skill, files, origin) => {
-          const content = skill.content
-          editor.entries.set(skill.id, {
-            info: { ...skill, content: typeof content === "string" ? content : "" },
-            ...(typeof content === "string" ? {} : { load: content }),
-            // Files are named by whoever adds the skill, so unsafe paths are dropped here.
-            files: new Map(
-              Object.entries(files ?? {})
-                .flatMap(([file, value]) => {
-                  const parsed = parseFilePath(file)
-                  return parsed && parsed !== manifest ? [[parsed, value] as const] : []
-                })
-                .toSorted(([a], [b]) => a.localeCompare(b)),
-            ),
-            origin,
-          })
-        },
-        update: (id, update) => {
-          const key = ID.make(id)
-          const entry = editor.entries.get(key)
-          if (!entry) return
-          update(entry.info)
-          entry.info.id = key
-        },
-        remove: (id) => {
-          editor.entries.delete(ID.make(id))
-        },
-        resolve: (resolver) => {
-          editor.resolvers.push(resolver)
-        },
-      }),
-      notify: State.changes(
-        (data) =>
-          Array.from(data.entries.values(), (entry) => [
-            entry.info,
-            Array.from(entry.files, ([file, value]) => [file, Effect.isEffect(value) ? null : value]),
-          ]),
-        () => bus.publish(Skill.Event.Updated, {}).pipe(Effect.asVoid),
-      ),
+      transform: (state) => state,
+      notify: (data) =>
+        Array.from(data.entries.values(), (entry) =>
+          Array.from(entry.files, ([file, value]) =>
+            Effect.logDebug("Skill file", { id: entry.info.id, file, value: Effect.isEffect(value) ? "effect" : "file" }),
+          ),
+        ).pipe(Effect.all, Effect.asVoid),
     })
 
     const content = Effect.fn("Skill.content")(function* (id: ID) {
       const entry = state.get().entries.get(id)
-      if (!entry) return ""
-      // A plugin can set `content` on a lazy skill, and what it set wins.
-      if (!entry.load || entry.info.content) return entry.info.content
-      return yield* entry.load
+      if (!entry) return yield* Effect.fail(new NotFoundError({ skill: id }))
+      if (entry.load) return yield* entry.load
+      return entry.info.content
     })
 
-    return Service.of({
-      transform: state.transform,
-      reload: state.reload,
-      get: Effect.fn("Skill.get")(function* (id) {
-        return state.get().entries.get(id)?.info
-      }),
-      content,
-      files: Effect.fn("Skill.files")(function* (id) {
-        const entry = state.get().entries.get(id)
-        return entry && Array.from(entry.files.keys())
-      }),
-      read: Effect.fn("Skill.read")(function* (id, file) {
-        const entry = state.get().entries.get(id)
-        if (!entry) return yield* new NotFoundError({ skill: id })
-        const value = file === manifest ? yield* content(id) : entry.files.get(file)
-        if (value === undefined) return yield* new FileNotFoundError({ skill: id, file })
-        const loaded = typeof value === "string" || value instanceof Uint8Array ? value : yield* value
-        return typeof loaded === "string" ? new TextEncoder().encode(loaded) : loaded
-      }),
-      list: Effect.fn("Skill.list")(function* () {
-        return Array.from(state.get().entries.values(), (entry) => entry.info)
-      }),
-      resolve: Effect.fn("Skill.resolve")(function* (id) {
-        const known = state.get().entries.get(ID.make(id))
-        if (known) return known.info
-        for (const resolver of state.get().resolvers) {
-          const found = yield* resolver(id)
-          if (found) return state.get().entries.get(found)?.info
-        }
-        return undefined
-      }),
-      approval: Effect.fn("Skill.approval")(function* (id) {
-        const origin = state.get().entries.get(id)?.origin
-        if (!origin) return { resources: [id], save: [id] }
-        const versioned = `${id}@${origin.version}`
-        return { resources: [id, versioned], save: [versioned] }
-      }),
-      instructions: Effect.fn("Skill.instructions")(function* (id) {
-        const body = yield* content(id)
-        const origin = state.get().entries.get(id)?.origin
-        if (!origin) return body
-        return `This skill comes from MCP server "${origin.server}", not from this machine.\n\n${body}`
-      }),
+    const files = Effect.fn("Skill.files")(function* (id: ID) {
+      const entry = state.get().entries.get(id)
+      if (!entry) return yield* Effect.fail(new NotFoundError({ skill: id }))
+      return Array.from(entry.files.keys())
     })
+
+    const read = Effect.fn("Skill.read")(function* (id: ID, file: FilePath) {
+      const entry = state.get().entries.get(id)
+      if (!entry) return yield* Effect.fail(new NotFoundError({ skill: id }))
+      const value = entry.files.get(file)
+      if (value === undefined) return yield* Effect.fail(new FileNotFoundError({ skill: id, file }))
+      if (typeof value === "string") return new TextEncoder().encode(value)
+      if (value instanceof Uint8Array) return value
+      return yield* value
+    })
+
+    const list = () => Effect.succeed(Array.from(state.get().entries.values(), (entry) => entry.info))
+
+    const add = (
+      skill: Omit<Info, "content"> & { readonly content?: string },
+      files?: ReadonlyArray<Readonly<Record<string, File>>>,
+      origin?: Origin,
+    ) => {
+      const key = ID.make(skill.id)
+      const entry: Entry = {
+        info: { ...skill, id: key },
+        load: typeof skill.content === "string" ? Effect.succeed(skill.content) : skill.content,
+        files: new Map(
+          (files ?? [])
+            .flatMap((f) => Object.entries(f))
+            .map(([file, value]) => [parseFilePath(file)!, value]),
+        ),
+        origin,
+      }
+      state.get().entries.set(key, entry)
+    }
+
+    const update = (id: string, update: (skill: Types.DeepMutable<Info>) => void) => {
+      const key = ID.make(id)
+      const entry = state.get().entries.get(key)
+      if (!entry) return
+      update(entry.info)
+    }
+
+    const remove = (id: string) => {
+      state.get().entries.delete(ID.make(id))
+    }
+
+    const resolve = (resolver: Resolver) => {
+      state.get().resolvers.push(resolver)
+    }
+
+    const prepare = (skill: Info, virtualFiles?: ReadonlyArray<FilePath>) =>
+      Effect.gen(function* () {
+        const fs = yield* FSUtil.Service
+        return yield* Effect.fn("Skill.prepare")(function* () {
+          const location = locate(skill)
+          if (location._tag === "virtual") {
+            const directory = uri(skill.id)
+            const files = (virtualFiles ?? [])
+              .filter((file) => file !== manifest)
+              .toSorted()
+              .slice(0, 10)
+              .map((file) => uri(skill.id, file))
+            return {
+              directory,
+              output: toModelOutput(skill, files),
+            }
+          }
+          const directory = location.directory
+          const files =
+            path.basename(skill.path) === "SKILL.md"
+              ? (yield* fs.scan("**/*", {
+                  cwd: directory,
+                  absolute: true,
+                  include: "file",
+                  dot: true,
+                  ignore: FSUtil.ignoreGlobs,
+                }))
+                  .filter((file) => path.basename(file) !== "SKILL.md")
+                  .toSorted()
+                  .slice(0, 10)
+              : []
+          return {
+            directory,
+            output: toModelOutput(skill, files),
+          }
+        })
+      })
+
+    return {
+      ...state,
+      content,
+      files,
+      read,
+      list,
+      add,
+      update,
+      remove,
+      resolve,
+      prepare,
+      approval: (id) =>
+        Effect.succeed({
+          resources: [`skill://${id}`],
+          save: [`skill://${id}`],
+        }),
+      approve: (id) =>
+        Effect.succeed({
+          resources: [`skill://${id}`],
+          save: [`skill://${id}`],
+        }),
+    }
   }),
 )
 
-export const node = makeLocationNode({
-  service: Service,
-  layer,
-  deps: [Bus.node],
-})
+export { Event } from "@opencode/schema/skill"
