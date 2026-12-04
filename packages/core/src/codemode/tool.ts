@@ -21,21 +21,7 @@ import {
   Error as ToolError,
   isIdempotent,
 } from "@opencode/schema/tool"
-import {
-  Cause,
-  Clock,
-  Context,
-  Deferred,
-  Duration,
-  Effect,
-  Exit,
-  Fiber,
-  Option,
-  Ref,
-  Schema,
-  Scope,
-  Semaphore,
-} from "effect"
+import { Cause, Clock, Context, Deferred, Effect, Exit, Fiber, Option, Ref, Schema, Scope, Semaphore } from "effect"
 import { App } from "../app.js"
 import { toSessionError } from "../session/to-session-error.js"
 import { definition, normalizedName } from "../tool/runtime.js"
@@ -356,56 +342,33 @@ export const suspend: (
 })
 
 /**
- * How long a planned handoff keeps retrying runs whose in-flight call can't be detached. The daemon's handoff ticket
- * stays valid for 120 seconds (process-daemon/src/ownership.rs), so this shorter window still leaves the next server
- * time to take over.
+ * Suspends every local full Code Mode run for a planned handoff, with one save attempt per run. A run blocked by an
+ * in-flight call that can't be detached is left unsaved and interrupted as usual. Without the snapshot store, or with
+ * full Code Mode off, it does nothing. Returns the runs that were not saved.
  */
-const SUSPEND_WINDOW = Duration.seconds(30)
-/** How often a blocked run is tried again while that window lasts. */
-const SUSPEND_RETRY = Duration.millis(25)
-
-/**
- * Suspends every local full Code Mode run for a planned handoff, retrying a run blocked by an in-flight call that
- * can't be detached until the window ends. A run still unsuspended is interrupted as usual. Without the snapshot store,
- * or with full Code Mode off, it does nothing. Returns the runs that were not saved.
- */
-export const suspendAll: (window?: Duration.Duration) => Effect.Effect<ReadonlyArray<string>> = Effect.fn(
-  "CodeModeTool.suspendAll",
-)(function* (window = SUSPEND_WINDOW) {
+export const suspendAll: Effect.Effect<ReadonlyArray<string>> = Effect.fn("CodeModeTool.suspendAll")(function* () {
   const store = yield* Effect.serviceOption(CodeModeSnapshots.Service)
   if (Option.isNone(store)) return []
-  const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(window)
-  // Only a call that can't be detached yet is worth another try. A save that did not suspend leaves an ended run or
-  // one another suspend is already saving, and a failed write can't succeed by repeating it.
-  const settled = new Set<string>()
-  const pending = () =>
-    Array.from(runs).filter(([runID, run]) => run.full && run.program !== undefined && !settled.has(runID))
-  while (true) {
-    // Re-read the registry every round, so a script started while the handoff waits is saved too.
-    const current = pending()
-    if (current.length === 0) return []
-    yield* Effect.forEach(
-      current,
-      ([runID]) =>
-        Effect.exit(suspend(runID)).pipe(
-          Effect.provideService(CodeModeSnapshots.Service, store.value),
-          Effect.tap((exit) => {
-            if (Exit.isFailure(exit)) {
-              if (Cause.hasInterrupts(exit.cause)) return Effect.interrupt
-              const failure = Cause.findErrorOption(exit.cause)
-              // A call that can't be detached yet may detach before the window ends, so it alone is retried.
-              if (Option.isSome(failure) && failure.value instanceof CodeMode.SuspendError) return Effect.void
-            }
-            settled.add(runID)
-            return Effect.void
-          }),
-        ),
-      { concurrency: "unbounded" },
-    )
-    if ((yield* Clock.currentTimeMillis) >= deadline) return pending().map(([runID]) => runID)
-    yield* Effect.sleep(SUSPEND_RETRY)
-  }
-})
+  const unsaved: Array<string> = []
+  yield* Effect.forEach(
+    Array.from(runs).filter(([, run]) => run.full && run.program !== undefined),
+    ([runID]) =>
+      Effect.exit(suspend(runID)).pipe(
+        Effect.provideService(CodeModeSnapshots.Service, store.value),
+        Effect.tap((exit) => {
+          if (Exit.isFailure(exit)) {
+            if (Cause.hasInterrupts(exit.cause)) return Effect.interrupt
+            const failure = Cause.findErrorOption(exit.cause)
+            // A blocked call leaves the run to the interrupt, while a run that failed to write keeps running here.
+            if (Option.isSome(failure) && failure.value instanceof CodeMode.SuspendError) unsaved.push(runID)
+          }
+          return Effect.void
+        }),
+      ),
+    { concurrency: "unbounded" },
+  )
+  return unsaved
+})()
 
 export const create = (
   inventory: Inventory,

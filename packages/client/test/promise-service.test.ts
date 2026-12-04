@@ -95,7 +95,7 @@ test("passes the prepared handoff to the replacement server", async () => {
   expect(await Bun.file(registration + ".pty-handoff").exists()).toBe(false)
 })
 
-test("waits past the request timeout for a handoff that suspends Code Mode scripts", async () => {
+test("allows a handoff that suspends Code Mode scripts to finish", async () => {
   await using fixture = await serviceFixture()
   const registration = fixture.registration
   fixture.spawn("slow-handoff")

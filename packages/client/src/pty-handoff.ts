@@ -11,8 +11,8 @@ type Sidecar = {
   readonly expiresAt: number
 }
 
-/** The handoff saves running Code Mode scripts before it answers, which can take up to 30 seconds. */
-const HANDOFF_TIMEOUT = 45_000
+/** The handoff saves running Code Mode scripts before it answers, so allow a little longer than a regular request. */
+const HANDOFF_TIMEOUT = 3_000
 
 /**
  * Publish the ticket before stopping its owner so every replacement contender can adopt it.

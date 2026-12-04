@@ -15,7 +15,7 @@ import {
   type Info,
   type Result,
 } from "@opencode/schema/tool"
-import { Duration, Effect, Exit, Fiber, Option, Schema } from "effect"
+import { Effect, Exit, Fiber, Option, Schema } from "effect"
 import { permissionService } from "../lib/permission"
 import { noToolCalls } from "../lib/tool"
 
@@ -609,88 +609,20 @@ describe("execute as a durable tool", () => {
 })
 
 describe("suspending every run for a planned handoff", () => {
-  test("retries a run blocked by a call that finishes within the window", async () => {
+  test("saves a run waiting on a detachable call", async () => {
     const store = CodeModeSnapshots.memory()
-    const called = Promise.withResolvers<void>()
-    const gate = Promise.withResolvers<void>()
-    const detached = Promise.withResolvers<void>()
-    const block = registration("block", unreached)
-    const wait = registration("wait", idempotent(unreached))
-    const runner: Runner = {
-      executeTool: (name) =>
-        name === "block"
-          ? Effect.promise(() => {
-              called.resolve()
-              return gate.promise
-            }).pipe(Effect.as({ output: "blocked" }))
-          : Effect.never.pipe(
-              Effect.onInterrupt(() => Effect.sync(() => detached.resolve())),
-              Effect.as({ output: "waited" }),
-            ),
-    }
-    const { phases } = executeTool([block, wait], runner, true)
+    const tool = registration("slow", idempotent(unreached))
+    const first = slow()
+    const { phases } = executeTool(tool, first.runner, true)
     const data = startData(
-      await run(
-        phases.start(
-          { code: "await tools.block({ value: 1 }); return (await tools.wait({ value: 2 })).output" },
-          context,
-        ),
-        store,
-      ),
+      await run(phases.start({ code: "return (await tools.slow({ value: 1 })).output" }, context), store),
     )
-    await called.promise
-    const suspending = run(CodeModeTool.suspendAll(Duration.seconds(1)), store)
-    await Bun.sleep(40)
-    // The blocked call still runs, so nothing is saved yet.
-    expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
-    gate.resolve()
-    expect(await suspending).toEqual([])
+    await first.called
+    expect(await run(CodeModeTool.suspendAll, store)).toEqual([])
     expect(Option.isSome(await run(store.read(data.runID), store))).toBe(true)
-    await detached.promise
   })
 
-  test("saves runs started while the handoff window is open", async () => {
-    const store = CodeModeSnapshots.memory()
-    const blockCalled = Promise.withResolvers<void>()
-    const gate = Promise.withResolvers<void>()
-    const waitCalled = Promise.withResolvers<void>()
-    const block = registration("block", unreached)
-    const wait = registration("wait", idempotent(unreached))
-    const runner: Runner = {
-      executeTool: (name) =>
-        name === "block"
-          ? Effect.promise(() => {
-              blockCalled.resolve()
-              return gate.promise
-            }).pipe(Effect.as({ output: "blocked" }))
-          : Effect.sync(() => waitCalled.resolve()).pipe(Effect.andThen(Effect.never), Effect.as({ output: "waited" })),
-    }
-    const { phases } = executeTool([block, wait], runner, true)
-    const first = startData(
-      await run(
-        phases.start(
-          { code: "await tools.block({ value: 1 }); return (await tools.wait({ value: 2 })).output" },
-          context,
-        ),
-        store,
-      ),
-    )
-    await blockCalled.promise
-    const suspending = run(CodeModeTool.suspendAll(Duration.seconds(1)), store)
-    await Bun.sleep(40)
-    expect(Option.isNone(await run(store.read(first.runID), store))).toBe(true)
-    // This run starts after the handoff read the registry, so a later round has to find it.
-    const second = startData(
-      await run(phases.start({ code: "return (await tools.wait({ value: 3 })).output" }, context), store),
-    )
-    await waitCalled.promise
-    gate.resolve()
-    expect(await suspending).toEqual([])
-    expect(Option.isSome(await run(store.read(first.runID), store))).toBe(true)
-    expect(Option.isSome(await run(store.read(second.runID), store))).toBe(true)
-  })
-
-  test("leaves a run whose call never finishes after the window", async () => {
+  test("leaves a blocked run unsaved immediately", async () => {
     const store = CodeModeSnapshots.memory()
     const called = Promise.withResolvers<void>()
     const tool = registration("block", unreached)
@@ -706,7 +638,10 @@ describe("suspending every run for a planned handoff", () => {
       await run(phases.start({ code: "return (await tools.block({ value: 1 })).output" }, context), store),
     )
     await called.promise
-    expect(await run(CodeModeTool.suspendAll(Duration.millis(80)), store)).toEqual([data.runID])
+    const started = Date.now()
+    // A call that can't be detached has no second attempt: the run is left to the interrupt.
+    expect(await run(CodeModeTool.suspendAll, store)).toEqual([data.runID])
+    expect(Date.now() - started).toBeLessThan(1_000)
     expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
     // The handoff goes on and interrupts the run as usual.
     await run(phases.cancel(data), store)
@@ -724,7 +659,7 @@ describe("suspending every run for a planned handoff", () => {
       await run(phases.start({ code: "return (await tools.block({ value: 1 })).output" }, context), store),
     )
     await called.promise
-    expect(await run(CodeModeTool.suspendAll(Duration.millis(10)), store)).toEqual([])
+    expect(await run(CodeModeTool.suspendAll, store)).toEqual([])
     expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
     await run(phases.cancel(data), store)
   })
@@ -759,11 +694,11 @@ describe("suspending every run for a planned handoff", () => {
     await run(phases.cancel(data), store)
   })
 
-  test("stops retrying a run whose snapshot write fails", async () => {
+  test("leaves a run unsaved when its snapshot write fails", async () => {
     const memory = CodeModeSnapshots.memory()
     const store: CodeModeSnapshots.Interface = {
       ...memory,
-      // Throw while preparing the write, so the failure is a defect rather than the SuspendError that is retried.
+      // Throw while preparing the write, so the failure is a defect rather than the SuspendError that is reported.
       write: () => {
         throw new Error("disk full")
       },
@@ -783,8 +718,8 @@ describe("suspending every run for a planned handoff", () => {
     )
     await called.promise
     const started = Date.now()
-    // The write cannot succeed by trying again, so the run is left unsaved rather than retried until the window ends.
-    expect(await run(CodeModeTool.suspendAll(Duration.seconds(2)), store)).toEqual([])
+    // The write cannot succeed by trying again, so it is not reported as a run left to the interrupt.
+    expect(await run(CodeModeTool.suspendAll, store)).toEqual([])
     expect(Date.now() - started).toBeLessThan(1_000)
     expect(Option.isNone(await run(memory.read(data.runID), memory))).toBe(true)
     await run(phases.cancel(data), store)

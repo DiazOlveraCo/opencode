@@ -65,7 +65,7 @@ const server = Bun.serve({
     if (pathname === "/api/experimental/persistent-pty/handoff" && (mode === "handoff" || mode === "slow-handoff")) {
       if (request.method !== "POST" || request.headers.get("authorization") !== "Basic " + btoa("opencode:private"))
         return new Response(null, { status: 401 })
-      // A handoff suspends running Code Mode scripts before answering.
+      // A handoff suspends running Code Mode scripts before answering, past the old 2-second request timeout.
       if (mode === "slow-handoff") await Bun.sleep(2_200)
       await writeFile(registration + ".prepared", JSON.stringify(handoff))
       return Response.json({ handoff })

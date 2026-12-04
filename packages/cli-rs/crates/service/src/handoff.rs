@@ -13,8 +13,8 @@ use crate::probe::Endpoint;
 /// How long a sidecar without terminals stays valid.
 const EMPTY_TTL_MS: f64 = 30_000.0;
 
-/// The handoff saves running Code Mode scripts before it answers, which can take up to 30 seconds.
-const HANDOFF_TIMEOUT: Duration = Duration::from_secs(45);
+/// The handoff saves running Code Mode scripts before it answers, so allow a little longer than a regular request.
+const HANDOFF_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The sidecar of a registration file.
 pub fn sidecar(file: &Path) -> PathBuf {
