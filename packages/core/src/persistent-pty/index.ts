@@ -2,7 +2,7 @@ export * as PersistentPty from "./index.js"
 
 import { stat } from "node:fs/promises"
 import path from "node:path"
-import { Context, Effect, FiberSet, Layer, Option, Schema, Stream } from "effect"
+import { Context, Effect, FiberSet, Layer, Schema, Stream } from "effect"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import {
   Added,
@@ -16,9 +16,6 @@ import {
 import { Session } from "@opencode/schema/session"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { Bus } from "../bus.js"
-import { CodeModeSnapshotFile } from "../codemode/snapshot-file.js"
-import { CodeModeSnapshots } from "../codemode/snapshots.js"
-import { CodeModeTool } from "../codemode/tool.js"
 import { Pty } from "@opencode/schema/pty"
 import { Global } from "@opencode/util/global"
 import { ShellSelect } from "../shell/select.js"
@@ -191,8 +188,6 @@ const makeLayer = (options: Options = {}) =>
     Effect.gen(function* () {
       const bus = yield* Bus.Service
       const global = yield* Global.Service
-      // Absent in a raw layer, where a handoff has no Code Mode runs to save.
-      const snapshots = yield* Effect.serviceOption(CodeModeSnapshots.Service)
       const runFork = yield* FiberSet.makeRuntime()
       let binary: Promise<string> | undefined
       const daemon = yield* makeDaemonTransport(
@@ -355,12 +350,7 @@ const makeLayer = (options: Options = {}) =>
 
       const handoff = Effect.fn("PersistentPty.handoff")(function* () {
         const prepared = yield* daemon.handoff.pipe(Effect.mapError(unavailable))
-        if (prepared) {
-          handoffExpiresAt = prepared.expiresAt
-          // Save local Code Mode runs before the server interrupts their steps, so the next server can resume them.
-          if (Option.isSome(snapshots))
-            yield* CodeModeTool.suspendAll().pipe(Effect.provideService(CodeModeSnapshots.Service, snapshots.value))
-        }
+        if (prepared) handoffExpiresAt = prepared.expiresAt
         return prepared
       })
 
@@ -517,7 +507,7 @@ export const configured = (options?: Options) =>
   makeGlobalNode({
     service: Service,
     layer: options === undefined ? layer : makeLayer(options),
-    deps: [Bus.node, Global.node, CodeModeSnapshotFile.node],
+    deps: [Bus.node, Global.node],
   })
 export const node = configured()
 

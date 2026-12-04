@@ -1,3 +1,4 @@
+import { CodeModeHandoff } from "@opencode/core/codemode/handoff"
 import { PersistentPty } from "@opencode/core/persistent-pty"
 import { PtyTicket } from "@opencode/core/pty/ticket"
 import {
@@ -136,7 +137,7 @@ export const PersistentPtyHandler = HttpApiBuilder.group(Api, "server.experiment
       .handle(
         "persistentPty.handoff",
         Effect.fnUntraced(function* () {
-          return { handoff: yield* pty.handoff().pipe(mapUnavailable) }
+          return { handoff: yield* CodeModeHandoff.handoff(pty).pipe(mapUnavailable) }
         }),
       )
       .handle(

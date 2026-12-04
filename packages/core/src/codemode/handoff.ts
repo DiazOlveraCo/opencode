@@ -1,0 +1,15 @@
+export * as CodeModeHandoff from "./handoff.js"
+
+import { Effect } from "effect"
+import type { PersistentPty } from "../persistent-pty.js"
+import { CodeModeTool } from "./tool.js"
+
+/**
+ * Prepares a planned daemon handoff, then saves local full Code Mode runs before the server interrupts their steps, so
+ * the next server can resume them. The prepared handoff is returned unchanged.
+ */
+export const handoff = Effect.fn("CodeModeHandoff.handoff")(function* (pty: PersistentPty.Interface) {
+  const prepared = yield* pty.handoff()
+  if (prepared) yield* CodeModeTool.suspendAll()
+  return prepared
+})

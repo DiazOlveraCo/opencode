@@ -21,6 +21,7 @@ import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { CodeModeHandoff } from "@opencode/core/codemode/handoff"
 import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
@@ -94,6 +95,7 @@ const makeWorld = (fullCodemode = true) =>
           AppNodeBuilder.build(
             LayerNode.group([
               PersistentPty.node,
+              CodeModeSnapshotFile.node,
               Shell.daemonNode,
               Session.node,
               LocationServiceMap.node,
@@ -452,7 +454,9 @@ describe("durable tool calls across a graceful restart", () => {
       )
       expect(yield* exists).toBe(false)
 
-      expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+      expect(
+        yield* CodeModeHandoff.handoff(Context.get(one, PersistentPty.Service)).pipe(Effect.provide(one)),
+      ).not.toBeNull()
       yield* Deferred.await(detached)
       expect(yield* exists).toBe(true)
       yield* Scope.close(first, Exit.void)
