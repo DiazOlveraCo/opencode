@@ -17,15 +17,18 @@ jobs:
           bun-version: latest
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Build binary
+      - name: Build CLI binary
         run: bun run build
+        working-directory: packages/cli
       - name: Test skill validate
         run: ./dist/index.js skill validate valley-girl
+        working-directory: packages/cli
       - name: Test skill scaffold
         run: ./dist/index.js skill scaffold test-skill --mode quick --output-dir /tmp/test-skill
+        working-directory: packages/cli
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
           name: opencode-binary
-          path: dist/index.js
+          path: packages/cli/dist/index.js
           retention-days: 30
