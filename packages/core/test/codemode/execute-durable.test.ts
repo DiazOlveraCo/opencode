@@ -607,6 +607,10 @@ describe("execute as a durable tool", () => {
 })
 
 describe("suspending every run for a planned handoff", () => {
+  test("gives the handoff 30 seconds by default", () => {
+    expect(Duration.toMillis(CodeModeTool.SUSPEND_WINDOW)).toBe(30_000)
+  })
+
   test("retries a run blocked by a call that finishes within the window", async () => {
     const store = CodeModeSnapshots.memory()
     const called = Promise.withResolvers<void>()
