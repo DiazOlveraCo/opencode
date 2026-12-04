@@ -448,7 +448,7 @@ describe("durable tool calls across a graceful restart", () => {
       const file = path.join(cache, CodeModeSnapshotFile.DIRECTORY, `${runID}.snapshot`)
       const exists = Effect.tryPromise(() => stat(file)).pipe(
         Effect.as(true),
-        Effect.catch(() => Effect.succeed(false)),
+        Effect.orElseSucceed(() => false),
       )
       expect(yield* exists).toBe(false)
 
