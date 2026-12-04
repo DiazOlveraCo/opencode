@@ -2,6 +2,7 @@
 // waits on the saved data in the background and tells the session how it ended.
 import { describe, expect } from "bun:test"
 import path from "path"
+import { stat } from "node:fs/promises"
 import { Context, Deferred, Effect, Exit, Layer, Schema, Scope, Stream } from "effect"
 import type { ChildProcess } from "effect/process"
 import { AI, LanguageModel, StreamEvent } from "@opencode/ai/effect"
@@ -20,12 +21,13 @@ import { Plugin } from "@opencode/core/plugin"
 import { Provider } from "@opencode/core/provider"
 import { AbsolutePath } from "@opencode/core/schema"
 import { Session } from "@opencode/core/session"
+import { CodeModeSnapshotFile } from "@opencode/core/codemode/snapshot-file"
 import { SessionRestart } from "@opencode/core/session/execution/restart"
 import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { Shell } from "@opencode/core/shell"
 import { Snapshot } from "@opencode/core/snapshot"
 import { Tool } from "@opencode/core/tool"
-import { durable } from "@opencode/schema/tool"
+import { durable, idempotent } from "@opencode/schema/tool"
 import { Environment } from "@opencode/core/environment/index"
 import { Flag } from "@opencode/core/flag"
 import { LayerNode } from "@opencode/util/effect/layer-node"
@@ -132,7 +134,7 @@ const makeWorld = (fullCodemode = true) =>
       if (caller) yield* registerCaller(services, scope)
       return { scope, app }
     })
-    return { llm: Context.get(llm, TestLLM.Test), project, server, boot }
+    return { llm: Context.get(llm, TestLLM.Test), project, server, boot, cache: path.join(root, "cache") }
   })
 const world = makeWorld()
 
@@ -397,6 +399,65 @@ describe("durable tool calls across a graceful restart", () => {
       expect(yield* Context.get(one.app, PersistentPty.Service).handoff()).not.toBeNull()
       yield* Scope.close(one.scope, Exit.void)
       expect(tool.cancels).toEqual([{ token: "work-1" }])
+    }),
+  )
+
+  it.live("suspends a running execute program for the handoff and leaves its snapshot", () =>
+    Effect.gen(function* () {
+      const { llm, project, server, cache } = yield* world
+      let turns = 0
+      yield* llm.serve((request) =>
+        request.tools.some((item) => item.name === "execute") && turns++ === 0
+          ? TestLLM.toolCall("call-execute", "execute", { code: "return await tools.fake_block({})" })
+          : TestLLM.text("Done", "done"),
+      )
+      const first = yield* Scope.make()
+      const one = yield* server(first)
+      const sessions = Context.get(one, Session.Service)
+      const session = yield* create(sessions, project)
+      const services = Context.get(one, LocationServiceMap.Service).get(session.location)
+      yield* Plugin.Service.use((plugins) => plugins.awaitActivation).pipe(Effect.provide(services))
+      const started = yield* Deferred.make<void>()
+      const detached = yield* Deferred.make<void>()
+      yield* Tool.Service.use((tools) =>
+        tools.transform((editor) =>
+          editor.add({
+            name: "fake_block",
+            description: "Waits until a suspend detaches it.",
+            input: Schema.Struct({}),
+            execute: idempotent<{}>(() =>
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Effect.never),
+                Effect.onInterrupt(() => Deferred.succeed(detached, undefined)),
+              ),
+            ),
+          }),
+        ),
+      ).pipe(Effect.provide(services), Scope.provide(first))
+      yield* sessions.prompt({ sessionID: session.id, text: "run it" })
+      yield* Deferred.await(started)
+      // The run's ID is saved with the execute call once its start returns.
+      const runID = yield* Effect.gen(function* () {
+        while (true) {
+          const parts = yield* toolParts(sessions, session.id)
+          const state = parts[0]?.state as { data?: { runID?: string } } | undefined
+          if (state?.data?.runID) return state.data.runID
+          yield* Effect.sleep(5)
+        }
+      })
+      const file = path.join(cache, CodeModeSnapshotFile.DIRECTORY, `${runID}.snapshot`)
+      const exists = Effect.tryPromise(() => stat(file)).pipe(
+        Effect.as(true),
+        Effect.catch(() => Effect.succeed(false)),
+      )
+      expect(yield* exists).toBe(false)
+
+      expect(yield* Context.get(one, PersistentPty.Service).handoff()).not.toBeNull()
+      yield* Deferred.await(detached)
+      expect(yield* exists).toBe(true)
+      yield* Scope.close(first, Exit.void)
+      // The execute call was left saved on the handoff interrupt, not cancelled, so its snapshot stays for the next server.
+      expect(yield* exists).toBe(true)
     }),
   )
 

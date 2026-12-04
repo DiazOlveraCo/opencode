@@ -21,7 +21,21 @@ import {
   Error as ToolError,
   isIdempotent,
 } from "@opencode/schema/tool"
-import { Clock, Context, Deferred, Effect, Exit, Fiber, Option, Ref, Schema, Scope, Semaphore } from "effect"
+import {
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Exit,
+  Fiber,
+  Option,
+  Ref,
+  Schema,
+  Scope,
+  Semaphore,
+} from "effect"
 import { App } from "../app.js"
 import { toSessionError } from "../session/to-session-error.js"
 import { definition, normalizedName } from "../tool/runtime.js"
@@ -235,6 +249,8 @@ type Settled = { output: typeof ExecuteOutput.Type; content: Array<Content>; met
 /** An execute call's run in this process, by run ID, from its start until it is waited on, cancelled or suspended. */
 type LocalRun = {
   readonly sessionID: string
+  /** Whether this run has full Code Mode, the only mode a planned handoff saves. */
+  readonly full: boolean
   /** Absent for code that failed to compile, which has nothing to suspend. */
   readonly program?: CodeMode.Program<RunServices, unknown>
   // Undefined once the run was suspended.
@@ -338,6 +354,48 @@ export const suspend: (
   yield* Fiber.await(run.fiber)
   return saved
 })
+
+/** How long a planned handoff keeps retrying runs whose in-flight call can't be detached. */
+const SUSPEND_WINDOW = Duration.seconds(5)
+/** How often a blocked run is tried again while that window lasts. */
+const SUSPEND_RETRY = Duration.millis(25)
+
+/**
+ * Suspends every local full Code Mode run for a planned handoff, retrying a run blocked by an in-flight call that
+ * can't be detached until the window ends. A run still unsuspended is interrupted as usual. Without the snapshot store,
+ * or with full Code Mode off, it does nothing. Returns the runs that were not saved.
+ */
+export const suspendAll: (window?: Duration.Duration) => Effect.Effect<ReadonlyArray<string>> = Effect.fn(
+  "CodeModeTool.suspendAll",
+)(function* (window = SUSPEND_WINDOW) {
+  const store = yield* Effect.serviceOption(CodeModeSnapshots.Service)
+  if (Option.isNone(store)) return []
+  const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(window)
+  const left = yield* Effect.forEach(
+    Array.from(runs).filter(([, run]) => run.full && run.program !== undefined),
+    ([runID, run]) =>
+      suspendForHandoff(runID, run, deadline).pipe(Effect.provideService(CodeModeSnapshots.Service, store.value)),
+    { concurrency: "unbounded" },
+  )
+  return left.filter((runID): runID is string => runID !== undefined)
+})
+
+const suspendForHandoff = (
+  runID: string,
+  run: LocalRun,
+  deadline: number,
+): Effect.Effect<string | undefined, never, CodeModeSnapshots.Service> =>
+  Effect.gen(function* () {
+    while (true) {
+      const attempted = yield* Effect.exit(suspend(runID))
+      // Anything but a blocking SuspendError leaves the run saved, ended or unable to save; the handoff goes on.
+      if (Exit.isSuccess(attempted)) return undefined
+      if (Cause.hasInterrupts(attempted.cause)) return yield* Effect.interrupt
+      if (runs.get(runID) !== run) return undefined
+      if ((yield* Clock.currentTimeMillis) >= deadline) return runID
+      yield* Effect.sleep(SUSPEND_RETRY)
+    }
+  })
 
 export const create = (
   inventory: Inventory,
@@ -534,6 +592,7 @@ export const create = (
       // The run stays registered after it ends, until its waiter, a cancel or a suspend takes it.
       const local: LocalRun = {
         sessionID: context.sessionID,
+        full: mode.full,
         program: run,
         fiber: yield* Effect.forkDetach(settled),
         state,
@@ -569,6 +628,7 @@ export const create = (
           const output = formatResult({ ok: false, error: program.error, toolCalls: [] }, [])
           runs.set(runID, {
             sessionID: context.sessionID,
+            full: mode.full,
             fiber: yield* Effect.forkDetach(
               Effect.succeed<Settled>({
                 output: { output, toolCalls: [], files: [], error: true as const },

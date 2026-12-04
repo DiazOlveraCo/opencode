@@ -13,7 +13,7 @@ import {
   type Info,
   type Result,
 } from "@opencode/schema/tool"
-import { Effect, Exit, Fiber, Option, Schema } from "effect"
+import { Duration, Effect, Exit, Fiber, Option, Schema } from "effect"
 import { permissionService } from "../lib/permission"
 import { noToolCalls } from "../lib/tool"
 
@@ -55,10 +55,11 @@ type Runner = {
 }
 
 // A fresh inventory each time, so each execute tool runs its own runtime, as in a fresh process.
-const executeTool = (tool: Info, runner: Runner) => {
+const executeTool = (tool: Info | ReadonlyArray<Info>, runner: Runner, full = false) => {
+  const tools = Array.isArray(tool) ? tool : [tool]
   const created = CodeModeTool.create(
-    { tools: new Map([[tool.name, tool]]) },
-    CodeModeTool.plain,
+    { tools: new Map(tools.map((item) => [item.name, item])) },
+    full ? { full: true, agents: false } : CodeModeTool.plain,
     (name, _tool, input) => runner.executeTool?.(name, input) ?? Effect.die("no tool runner"),
     allowAll,
     undefined,
@@ -602,5 +603,86 @@ describe("execute as a durable tool", () => {
       { file: "a.txt", status: "modified", additions: 1, deletions: 0, patch: "+a" },
     ])
     expect(settled.output.files).toEqual([expect.objectContaining({ name: "a" })])
+  })
+})
+
+describe("suspending every run for a planned handoff", () => {
+  test("retries a run blocked by a call that finishes within the window", async () => {
+    const store = CodeModeSnapshots.memory()
+    const called = Promise.withResolvers<void>()
+    const gate = Promise.withResolvers<void>()
+    const detached = Promise.withResolvers<void>()
+    const block = registration("block", unreached)
+    const wait = registration("wait", idempotent(unreached))
+    const runner: Runner = {
+      executeTool: (name) =>
+        name === "block"
+          ? Effect.promise(() => {
+              called.resolve()
+              return gate.promise
+            }).pipe(Effect.as({ output: "blocked" }))
+          : Effect.never.pipe(
+              Effect.onInterrupt(() => Effect.sync(() => detached.resolve())),
+              Effect.as({ output: "waited" }),
+            ),
+    }
+    const { phases } = executeTool([block, wait], runner, true)
+    const data = startData(
+      await run(
+        phases.start(
+          { code: "await tools.block({ value: 1 }); return (await tools.wait({ value: 2 })).output" },
+          context,
+        ),
+        store,
+      ),
+    )
+    await called.promise
+    const suspending = run(CodeModeTool.suspendAll(Duration.seconds(1)), store)
+    await Bun.sleep(40)
+    // The blocked call still runs, so nothing is saved yet.
+    expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
+    gate.resolve()
+    expect(await suspending).toEqual([])
+    expect(Option.isSome(await run(store.read(data.runID), store))).toBe(true)
+    await detached.promise
+  })
+
+  test("leaves a run whose call never finishes after the window", async () => {
+    const store = CodeModeSnapshots.memory()
+    const called = Promise.withResolvers<void>()
+    const tool = registration("block", unreached)
+    const { phases } = executeTool(
+      tool,
+      {
+        executeTool: () =>
+          Effect.sync(() => called.resolve()).pipe(Effect.andThen(Effect.never), Effect.as({ output: "done" })),
+      },
+      true,
+    )
+    const data = startData(
+      await run(phases.start({ code: "return (await tools.block({ value: 1 })).output" }, context), store),
+    )
+    await called.promise
+    expect(await run(CodeModeTool.suspendAll(Duration.millis(80)), store)).toEqual([data.runID])
+    expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
+    // The handoff goes on and interrupts the run as usual.
+    await run(phases.cancel(data), store)
+  })
+
+  test("does nothing without full Code Mode", async () => {
+    const store = CodeModeSnapshots.memory()
+    const called = Promise.withResolvers<void>()
+    const tool = registration("block", unreached)
+    const { phases } = executeTool(tool, {
+      executeTool: () =>
+        Effect.sync(() => called.resolve()).pipe(Effect.andThen(Effect.never), Effect.as({ output: "done" })),
+    })
+    const data = startData(
+      await run(phases.start({ code: "return (await tools.block({ value: 1 })).output" }, context), store),
+    )
+    await called.promise
+    expect(await run(CodeModeTool.suspendAll(Duration.millis(10)), store)).toEqual([])
+    expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
+    await run(phases.cancel(data), store)
   })
 })
