@@ -1,3 +1,6 @@
+import { validateFrontmatter, validateICM } from "../skill.js"
+import { Config } from "../config.js"
+
 export * as SkillDiscovery from "./discovery.js"
 
 import path from "path"
@@ -104,6 +107,24 @@ const layer = Layer.effect(
         if (!data) return []
 
         const sourceRoot = path.resolve(global.cache, "skills", Hash.fast(base))
+
+        // Validate skills at discovery if config requires it
+        const config = yield* Config.Service
+        const cfg = yield* config.entries().pipe(Effect.map(latest))
+        const strictFrontmatter = cfg?.info?.skills?.validateFrontmatter === "strict"
+        const requireICM = cfg?.info?.skills?.requireICM === true
+
+        if (strictFrontmatter || requireICM) {
+          for (const skill of data.skills) {
+            if (strictFrontmatter) {
+              yield* validateFrontmatter({ ...skill, content: "" }).pipe(Effect.catchAll(() => Effect.succeed(undefined)))
+            }
+            if (requireICM) {
+              yield* validateICM(path.resolve(sourceRoot, skill.name)).pipe(Effect.catchAll(() => Effect.succeed(undefined)))
+            }
+          }
+        }
+
         return yield* Effect.forEach(
           data.skills.flatMap((skill) => {
             if (!isSafeSegment(skill.name)) {
