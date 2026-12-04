@@ -1,0 +1,31 @@
+name: Skill Enforcement Build
+on:
+  push:
+    branches: [skill-enforcement, main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: skill-enforcement
+      - uses: oven-sh/setup-bun@v1
+        with:
+          bun-version: latest
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+      - name: Build binary
+        run: bun run build
+      - name: Test skill validate
+        run: ./dist/index.js skill validate valley-girl
+      - name: Test skill scaffold
+        run: ./dist/index.js skill scaffold test-skill --mode quick --output-dir /tmp/test-skill
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: opencode-binary
+          path: dist/index.js
+          retention-days: 30
