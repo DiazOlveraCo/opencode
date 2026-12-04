@@ -413,4 +413,3 @@ export const node = Layer.effect(
   }),
 )
 
-export { Event } from "@opencode/schema/skill"
