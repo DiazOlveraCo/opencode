@@ -355,7 +355,11 @@ export const suspend: (
   return saved
 })
 
-/** How long a planned handoff keeps retrying runs whose in-flight call can't be detached. */
+/**
+ * How long a planned handoff keeps retrying runs whose in-flight call can't be detached. The daemon's handoff ticket
+ * stays valid for 120 seconds (process-daemon/src/ownership.rs), so this shorter window still leaves the next server
+ * time to take over.
+ */
 const SUSPEND_WINDOW = Duration.seconds(30)
 /** How often a blocked run is tried again while that window lasts. */
 const SUSPEND_RETRY = Duration.millis(25)
@@ -371,7 +375,8 @@ export const suspendAll: (window?: Duration.Duration) => Effect.Effect<ReadonlyA
   const store = yield* Effect.serviceOption(CodeModeSnapshots.Service)
   if (Option.isNone(store)) return []
   const deadline = (yield* Clock.currentTimeMillis) + Duration.toMillis(window)
-  // A save that did not suspend leaves an ended run or one another suspend is already saving; neither is retried.
+  // Only a call that can't be detached yet is worth another try. A save that did not suspend leaves an ended run or
+  // one another suspend is already saving, and a failed write can't succeed by repeating it.
   const settled = new Set<string>()
   const pending = () =>
     Array.from(runs).filter(([runID, run]) => run.full && run.program !== undefined && !settled.has(runID))
@@ -385,8 +390,13 @@ export const suspendAll: (window?: Duration.Duration) => Effect.Effect<ReadonlyA
         Effect.exit(suspend(runID)).pipe(
           Effect.provideService(CodeModeSnapshots.Service, store.value),
           Effect.tap((exit) => {
-            if (Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause)) return Effect.interrupt
-            if (Exit.isSuccess(exit)) settled.add(runID)
+            if (Exit.isFailure(exit)) {
+              if (Cause.hasInterrupts(exit.cause)) return Effect.interrupt
+              const failure = Cause.findErrorOption(exit.cause)
+              // A call that can't be detached yet may detach before the window ends, so it alone is retried.
+              if (Option.isSome(failure) && failure.value instanceof CodeMode.SuspendError) return Effect.void
+            }
+            settled.add(runID)
             return Effect.void
           }),
         ),

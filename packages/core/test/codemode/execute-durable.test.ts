@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test"
 import { App } from "@opencode/core/app"
+import { CodeModeHandoff } from "@opencode/core/codemode/handoff"
 import { CodeModeSnapshots } from "@opencode/core/codemode/snapshots"
 import { CodeModeTool } from "@opencode/core/codemode/tool"
+import type { PersistentPty } from "@opencode/core/persistent-pty"
 import { Agent } from "@opencode/schema/agent"
 import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
@@ -724,6 +726,65 @@ describe("suspending every run for a planned handoff", () => {
     await called.promise
     expect(await run(CodeModeTool.suspendAll(Duration.millis(10)), store)).toEqual([])
     expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
+    await run(phases.cancel(data), store)
+  })
+
+  test("saves a run when the PTY handoff has no ticket", async () => {
+    const store = CodeModeSnapshots.memory()
+    const called = Promise.withResolvers<void>()
+    const detached = Promise.withResolvers<void>()
+    const tool = registration("wait", idempotent(unreached))
+    const { phases } = executeTool(
+      tool,
+      {
+        executeTool: () =>
+          Effect.sync(() => called.resolve()).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Effect.sync(() => detached.resolve())),
+            Effect.as({ output: "done" }),
+          ),
+      },
+      true,
+    )
+    const data = startData(
+      await run(phases.start({ code: "return (await tools.wait({ value: 1 })).output" }, context), store),
+    )
+    await called.promise
+    // A daemon with no persistent terminals prepares no handoff and returns null.
+    const pty = { handoff: () => Effect.succeed(null) } as unknown as PersistentPty.Interface
+    expect(await run(CodeModeHandoff.handoff(pty), store)).toBeNull()
+    await detached.promise
+    expect(Option.isSome(await run(store.read(data.runID), store))).toBe(true)
+  })
+
+  test("stops retrying a run whose snapshot write fails", async () => {
+    const memory = CodeModeSnapshots.memory()
+    const store: CodeModeSnapshots.Interface = {
+      ...memory,
+      // Throw while preparing the write, so the failure is a defect rather than the SuspendError that is retried.
+      write: () => {
+        throw new Error("disk full")
+      },
+    }
+    const called = Promise.withResolvers<void>()
+    const tool = registration("wait", idempotent(unreached))
+    const { phases } = executeTool(
+      tool,
+      {
+        executeTool: () =>
+          Effect.sync(() => called.resolve()).pipe(Effect.andThen(Effect.never), Effect.as({ output: "done" })),
+      },
+      true,
+    )
+    const data = startData(
+      await run(phases.start({ code: "return (await tools.wait({ value: 1 })).output" }, context), store),
+    )
+    await called.promise
+    const started = Date.now()
+    // The write cannot succeed by trying again, so the run is left unsaved rather than retried until the window ends.
+    expect(await run(CodeModeTool.suspendAll(Duration.seconds(2)), store)).toEqual([])
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(Option.isNone(await run(memory.read(data.runID), memory))).toBe(true)
     await run(phases.cancel(data), store)
   })
 })
