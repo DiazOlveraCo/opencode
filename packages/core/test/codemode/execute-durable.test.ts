@@ -729,10 +729,10 @@ describe("suspending every run for a planned handoff", () => {
     await run(phases.cancel(data), store)
   })
 
-  test("saves a run when the PTY handoff has no ticket", async () => {
+  test("leaves a run running when the PTY handoff has no ticket", async () => {
     const store = CodeModeSnapshots.memory()
     const called = Promise.withResolvers<void>()
-    const detached = Promise.withResolvers<void>()
+    let interrupted = false
     const tool = registration("wait", idempotent(unreached))
     const { phases } = executeTool(
       tool,
@@ -740,7 +740,7 @@ describe("suspending every run for a planned handoff", () => {
         executeTool: () =>
           Effect.sync(() => called.resolve()).pipe(
             Effect.andThen(Effect.never),
-            Effect.onInterrupt(() => Effect.sync(() => detached.resolve())),
+            Effect.onInterrupt(() => Effect.sync(() => (interrupted = true))),
             Effect.as({ output: "done" }),
           ),
       },
@@ -750,11 +750,13 @@ describe("suspending every run for a planned handoff", () => {
       await run(phases.start({ code: "return (await tools.wait({ value: 1 })).output" }, context), store),
     )
     await called.promise
-    // A daemon with no persistent terminals prepares no handoff and returns null.
+    // A daemon with no persistent terminals prepares no ticket, so the step settles its calls normally. Saving the run
+    // here would leave a snapshot the next server never asks for, so it keeps running until the server shuts down.
     const pty = { handoff: () => Effect.succeed(null) } as unknown as PersistentPty.Interface
     expect(await run(CodeModeHandoff.handoff(pty), store)).toBeNull()
-    await detached.promise
-    expect(Option.isSome(await run(store.read(data.runID), store))).toBe(true)
+    expect(interrupted).toBe(false)
+    expect(Option.isNone(await run(store.read(data.runID), store))).toBe(true)
+    await run(phases.cancel(data), store)
   })
 
   test("stops retrying a run whose snapshot write fails", async () => {
