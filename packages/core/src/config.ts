@@ -24,7 +24,6 @@ import { ConfigIntegration } from "./config/integration.js"
 import { ManagedPolicy } from "./managed-policy.js"
 import { Connection } from "@opencode/schema/connection"
 import { WellKnown } from "./wellknown.js"
-import { Skill } from "./skill.js"
 import { AppProcess } from "@opencode/util/process"
 import { ChildProcess } from "effect/process"
 
@@ -69,10 +68,6 @@ export interface Interface {
    * managed policies: its settings layer below remote, user, and project config, while its policies outrank theirs.
    * Changing it reloads config like any other source.
    */
-    /** Skills validation config */
-  readonly skills: () => Effect.Effect<SkillsConfig | undefined>
-  /** Plan mode guard - throws on writes in Plan mode */
-  readonly assertNotPlan: (toolName: string) => Effect.Effect<void, any>
   readonly integration?: (
     integrationID: ConfigIntegration.Document["integrationID"],
     document: ConfigIntegration.Document | undefined,
@@ -91,17 +86,6 @@ export const Options = Schema.Struct({
   content: Schema.optional(Schema.String),
 })
 export type Options = typeof Options.Type
-/** Skills validation configuration */
-export const SkillsConfig = Schema.Struct({
-  /** Validate frontmatter: "strict" (block), "warn" (log), "off" (skip) */
-  validateFrontmatter: Schema.optional(Schema.Literals("strict", "warn", "off")),
-  /** Require ICM structure (IDENTITY.md, CONTEXT.md, _config/) at discovery */
-  requireICM: Schema.optional(Schema.Boolean),
-  /** Require valid description formula (6 elements) at load */
-  requireDescription: Schema.optional(Schema.Boolean),
-})
-export type SkillsConfig = typeof SkillsConfig.Type
-
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Config") {}
 
@@ -133,8 +117,6 @@ export const testLayer = (
             Effect.map(([documents, entries]) => [...documents.values(), ...entries]),
           ),
         compatibility: () => Effect.succeed(compatibility),
-    skills: () => Effect.succeed(undefined),
-    assertNotPlan: () => Effect.succeed(undefined),
         changes: () => Stream.fromPubSub(updates),
         setEntries: (next) => Ref.set(entries, next),
         emitChange: (update) => PubSub.publish(updates, update).pipe(Effect.asVoid),
